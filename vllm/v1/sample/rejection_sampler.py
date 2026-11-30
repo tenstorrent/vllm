@@ -10,6 +10,11 @@ import torch.nn as nn
 from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
 from vllm.v1.outputs import LogprobsLists, LogprobsTensors, SamplerOutput
+from vllm.v1.sample.logits_processor.builtin import (
+    LogitBiasLogitsProcessor,
+    MinPLogitsProcessor,
+)
+from vllm.v1.sample.logits_processor.interface import LogitsProcessor
 from vllm.v1.sample.metadata import SamplingMetadata
 from vllm.v1.sample.ops.bad_words import apply_bad_words_with_drafts
 from vllm.v1.sample.ops.penalties import apply_all_penalties
@@ -268,8 +273,16 @@ class RejectionSampler(nn.Module):
                 sampling_metadata.spec_token_ids,
             )
 
-        # Calculate indices of target logits.
-        if sampling_metadata.allowed_token_ids_mask is not None or has_penalties:
+        logit_bias = _find_logitsproc(sampling_metadata, LogitBiasLogitsProcessor)
+        has_logit_bias = logit_bias is not None and bool(logit_bias.biases)
+
+        # Calculate indices of target logits. These map each expanded draft-token
+        # row back to the request it belongs to.
+        if (
+            sampling_metadata.allowed_token_ids_mask is not None
+            or has_penalties
+            or has_logit_bias
+        ):
             num_requests = len(sampling_metadata.output_token_ids)
             num_draft_tokens = torch.tensor(metadata.num_draft_tokens, device="cpu")
             original_indices = torch.arange(num_requests, device="cpu")
@@ -277,6 +290,7 @@ class RejectionSampler(nn.Module):
             repeat_indices = repeat_indices_cpu.to(
                 device=logits.device, non_blocking=True
             )
+            # apply_penalties is a no-op when there are no penalties.
             logits = self.apply_penalties(
                 logits, sampling_metadata, metadata, repeat_indices, output_token_ids
             )
@@ -285,6 +299,12 @@ class RejectionSampler(nn.Module):
             if sampling_metadata.allowed_token_ids_mask is not None:
                 token_mask = sampling_metadata.allowed_token_ids_mask[repeat_indices]
                 logits.masked_fill_(token_mask, float("-inf"))
+
+            # Apply logit_bias. Mirrors LogitBiasLogitsProcessor.apply, but the
+            # per-request additive bias is broadcast across each request's
+            # draft-token rows (unlike the one-row-per-request sampler path).
+            if has_logit_bias:
+                _apply_logit_bias_to_drafts(logits, logit_bias, repeat_indices)
 
         # Apply bad words exclusion.
         if bad_words_token_ids := sampling_metadata.bad_words_token_ids:
@@ -441,6 +461,47 @@ def rejection_sample(
     return output_token_ids
 
 
+def _find_logitsproc(
+    sampling_metadata: SamplingMetadata, cls: type
+) -> LogitsProcessor | None:
+    """Return the first active logits processor of ``cls``, or None."""
+    for proc in sampling_metadata.logitsprocs.all:
+        if isinstance(proc, cls):
+            return proc
+    return None
+
+
+def _apply_logit_bias_to_drafts(
+    logits: torch.Tensor,  # [num_tokens, vocab_size]
+    logit_bias: LogitBiasLogitsProcessor,
+    repeat_indices: torch.Tensor,  # [num_tokens] -> request index per row
+) -> None:
+    """Add each request's per-token logit bias to all of its draft-token rows."""
+    for req, token_biases in logit_bias.biases.items():
+        rows = (repeat_indices == req).nonzero(as_tuple=True)[0]
+        if rows.numel() == 0:
+            continue
+        tok_ids = torch.tensor(
+            list(token_biases.keys()), device=logits.device, dtype=torch.long
+        )
+        biases = torch.tensor(
+            list(token_biases.values()), device=logits.device, dtype=logits.dtype
+        )
+        logits[rows.unsqueeze(1), tok_ids.unsqueeze(0)] += biases
+
+
+def _apply_min_p_to_drafts(
+    logits: torch.Tensor,  # [num_tokens, vocab_size]
+    min_p: torch.Tensor,  # [num_tokens]
+) -> None:
+    """Mask tokens below the per-row min_p threshold (mirrors
+    MinPLogitsProcessor.apply with a per-token threshold)."""
+    probs = torch.softmax(logits, dim=-1)
+    max_probs = probs.amax(dim=-1, keepdim=True)
+    invalid = probs < (max_probs * min_p.unsqueeze(-1))
+    logits.masked_fill_(invalid, -float("inf"))
+
+
 def apply_sampling_constraints(
     logits: torch.Tensor,  # [num_tokens, vocab_size]
     cu_num_draft_tokens: torch.Tensor,  # [batch_size]
@@ -477,6 +538,17 @@ def apply_sampling_constraints(
     )
     # NOTE(woosuk): Update `logits` in place to avoid allocating a new tensor.
     logits.div_(temperature.unsqueeze(-1))
+
+    # Apply min_p after temperature and before top-k/top-p, matching the
+    # Sampler's ordering for the non-speculative path. min_p is a per-request
+    # scalar expanded to one value per draft-token row.
+    min_p_proc = _find_logitsproc(sampling_metadata, MinPLogitsProcessor)
+    if min_p_proc is not None and min_p_proc.min_p_count:
+        per_req_min_p = min_p_proc.min_p.reshape(-1)  # [batch_size]
+        min_p = expand_batch_to_tokens(
+            per_req_min_p, cu_num_draft_tokens, num_tokens
+        )
+        _apply_min_p_to_drafts(logits, min_p)
 
     # Get expanded top_k and top_p tensors.
     top_k = None

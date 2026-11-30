@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from dataclasses import replace
 from typing import Any
 from unittest.mock import Mock
 
@@ -9,9 +10,19 @@ import torch.nn.functional as F
 
 from tests.v1.sample.utils import create_allowed_token_ids
 from vllm.platforms import current_platform
+from vllm.sampling_params import SamplingParams
 from vllm.v1.sample.logits_processor import LogitsProcessors
+from vllm.v1.sample.logits_processor.builtin import (
+    LogitBiasLogitsProcessor,
+    MinPLogitsProcessor,
+)
+from vllm.v1.sample.logits_processor.interface import BatchUpdate
 from vllm.v1.sample.metadata import SamplingMetadata
-from vllm.v1.sample.rejection_sampler import PLACEHOLDER_TOKEN_ID, RejectionSampler
+from vllm.v1.sample.rejection_sampler import (
+    PLACEHOLDER_TOKEN_ID,
+    RejectionSampler,
+    apply_sampling_constraints,
+)
 from vllm.v1.sample.sampler import Sampler, SamplerOutput
 from vllm.v1.spec_decode.metadata import SpecDecodeMetadata
 
@@ -778,3 +789,98 @@ def test_allowed_token_ids(rejection_sampler):
         device=logits.device,
     )
     assert torch.equal(output.sampled_token_ids, expected)
+
+
+# ---------------------------------------------------------------------------
+# min_p and logit_bias under speculative decoding.
+#
+# These are applied to the target logits that drive draft verification and
+# recovered-token sampling, mirroring the non-speculative Sampler ordering
+# (logit_bias with penalties, then temperature, then min_p, then top-k/top-p).
+# The bonus token is handled by the Sampler itself, so it is mocked here; these
+# tests cover the target-logits path that the RejectionSampler owns.
+# ---------------------------------------------------------------------------
+
+
+def _build_single_logitsproc(cls, added_params, batch_size, device):
+    """Build a LogitsProcessors holding one populated builtin processor."""
+    vllm_config = Mock()
+    vllm_config.scheduler_config.max_num_seqs = batch_size
+    proc = cls(vllm_config, torch.device(device), False)
+    added = [(i, params, None, []) for i, params in enumerate(added_params)]
+    proc.update_state(
+        BatchUpdate(batch_size=batch_size, removed=[], added=added, moved=[])
+    )
+    return LogitsProcessors([proc])
+
+
+@pytest.mark.parametrize(
+    "params",
+    [{"min_p": 0.1}, {"logit_bias": {0: 1.0}}, {"min_p": 0.05, "logit_bias": {1: -1.0}}],
+)
+def test_validate_spec_decode_accepts_min_p_and_logit_bias(params):
+    # min_p and logit_bias are honored under speculative decoding (applied to
+    # the target logits), so validation must not reject them.
+    SamplingParams(**params)._validate_spec_decode(object())
+
+
+def test_validate_spec_decode_still_rejects_min_tokens():
+    with pytest.raises(ValueError, match="min_tokens"):
+        SamplingParams(min_tokens=2)._validate_spec_decode(object())
+
+
+def test_apply_sampling_constraints_honors_min_p():
+    device = DEVICE
+    # req0: min_p 0.5 (prunes low-probability tokens); req1: min_p 0 (untouched).
+    logitsprocs = _build_single_logitsproc(
+        MinPLogitsProcessor,
+        [SamplingParams(min_p=0.5), SamplingParams(min_p=0.0)],
+        batch_size=2,
+        device=device,
+    )
+    metadata = replace(
+        create_sampling_metadata(
+            all_greedy=False, temperature=torch.tensor([1.0, 1.0], device=device)
+        ),
+        logitsprocs=logitsprocs,
+    )
+    # One draft-token row per request.
+    logits = torch.tensor(
+        [[2.0, 1.0, 0.0, -5.0], [0.0, 0.0, 0.0, 5.0]], device=device
+    )
+    cu_num_draft_tokens = torch.tensor([1, 2], device=device)
+    out = apply_sampling_constraints(logits.clone(), cu_num_draft_tokens, metadata)
+    # req0: the peak token survives, the far-below-threshold token is masked.
+    assert not torch.isneginf(out[0, 0])
+    assert torch.isneginf(out[0, 3])
+    # req1: min_p 0 and no top-k/top-p leaves the row unchanged.
+    assert torch.equal(out[1], logits[1])
+
+
+def test_apply_logits_processors_honors_logit_bias(rejection_sampler):
+    device = DEVICE
+    # req0 biases token 3 up, req1 biases token 0 down.
+    logitsprocs = _build_single_logitsproc(
+        LogitBiasLogitsProcessor,
+        [SamplingParams(logit_bias={3: 100.0}), SamplingParams(logit_bias={0: -100.0})],
+        batch_size=2,
+        device=device,
+    )
+    # req0 has two draft tokens, req1 has one.
+    spec_tokens = [[10, 11], [12]]
+    logits = torch.zeros((3, 20), device=device)
+    metadata = replace(
+        create_sampling_metadata(all_greedy=True, output_token_ids=[[], []]),
+        logitsprocs=logitsprocs,
+    )
+    spec_metadata = create_spec_decode_metadata(spec_tokens, logits)
+    out = rejection_sampler.apply_logits_processors(
+        logits.clone(), metadata, spec_metadata
+    )
+    # req0's +100 bias reaches both of its draft rows.
+    assert out[0, 3] == 100.0
+    assert out[1, 3] == 100.0
+    # req1's -100 bias reaches its single row.
+    assert out[2, 0] == -100.0
+    # An unbiased entry is untouched.
+    assert out[0, 5] == 0.0

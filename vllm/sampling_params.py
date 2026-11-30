@@ -669,11 +669,15 @@ class SamplingParams(
         if speculative_config is None:
             return
 
-        # Some sampling parameters are not yet compatible with spec decoding.
-        if self.min_tokens > 1 or self.min_p > _SAMPLING_EPS or self.logit_bias:
+        # min_p and logit_bias are applied to the target logits before
+        # rejection sampling (see RejectionSampler), so they are honored under
+        # speculative decoding. min_tokens is still unsupported: it masks the
+        # EOS/stop tokens based on a running output length that is ambiguous
+        # across speculative draft positions.
+        if self.min_tokens > 1:
             raise ValueError(
-                "The min_tokens, min_p, and logit_bias sampling parameters "
-                "are not yet supported with speculative decoding."
+                "The min_tokens sampling parameter is not yet supported with "
+                "speculative decoding."
             )
 
     def _validate_structured_outputs(

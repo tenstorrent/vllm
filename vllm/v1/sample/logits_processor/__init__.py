@@ -201,11 +201,17 @@ def build_logitsprocs(
     if vllm_config.speculative_config:
         if custom_logitsprocs:
             raise ValueError(STR_SPEC_DEC_REJECTS_LOGITSPROCS)
-        logger.warning(
-            "min_p, logit_bias, and min_tokens parameters won't currently work "
-            "with speculative decoding enabled."
+        logger.warning_once(
+            "The min_tokens parameter won't currently work with speculative "
+            "decoding enabled and is rejected for such requests."
         )
-        return LogitsProcessors()
+        # min_p and logit_bias are honored under speculative decoding: they are
+        # applied to the bonus-token logits here and to the target logits in
+        # the RejectionSampler. min_tokens is excluded (see MinTokens below).
+        spec_decode_safe = (LogitBiasLogitsProcessor, MinPLogitsProcessor)
+        return LogitsProcessors(
+            ctor(vllm_config, device, is_pin_memory) for ctor in spec_decode_safe
+        )
 
     custom_logitsprocs_classes = _load_custom_logitsprocs(custom_logitsprocs)
     return LogitsProcessors(
